@@ -41,7 +41,7 @@ const program = new Command();
 program
     .name('dorca-cli')
     .description('CLI to the dorca cloud (https://dorca.dev)')
-    .version(cliVersion, '-V, -v, --version', 'output the version number')
+    .version(cliVersion, '-V, --V, -v, --v, --version', 'output the version number')
 
 program.command('login')
     .alias('l')

@@ -74,7 +74,7 @@ async function loginCommand(inputToken = "") {
 
     let tokenResult = await Cloud(accessToken).checkToken()
     if (!tokenResult.success || !tokenResult.isValid) {
-        return Errors.message(`The access token is not valid, please try to login again. (error: ${tokenResult?.error})`)
+        return Errors.message(`The access token is not valid. Run 'cloud login' to sign in again. (error: ${tokenResult?.error})`)
     }
 
     Config.set('accessToken', accessToken);
