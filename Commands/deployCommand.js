@@ -10,8 +10,8 @@ import {JSON_SCHEMA, load} from 'js-yaml'
 import fs from "fs";
 import path from "path";
 import {frontendURL} from "atagon-cloud-sdk";
-import {now, playSound, printBuildSummary, printWithSpinner, theme, Util} from "../Helpers/Utilities.js";
-import ora from "ora";
+import {now, playSound, printBuildSummary, terminalLink, theme, Util} from "../Helpers/Utilities.js";
+import {createDeploymentStepsDisplay} from "../Helpers/DeploymentStepsDisplay.js";
 import {setupAuth} from "../Helpers/LoginHelper.js";
 import {Errors} from "../Helpers/LocalLogger.js";
 import Log from "../Helpers/Log.js";
@@ -26,84 +26,124 @@ async function deployCommand(_accessToken, templateFileName = '/template.yaml') 
 
     let startTime = now()
 
-
     let cloud = setupRes.cloud
 
-    Log.info("Starting Build from CLI")
-
-    let parsedTemplate = await getTemplate(templateFileName)
-    if (!parsedTemplate.success) return parsedTemplate
-
-    let template = parsedTemplate.parsedTemplate
-
-    Log.info(`Using template file: ${templateFileName}`)
-
-    let allResources = template?.Resources ?? {}
-    let resourceNames = Object.keys(allResources)
-    let resourcesLength = resourceNames.length
-
-    Log.info(`Detected ${resourcesLength}x Resources`)
-
-    Log.info("Start building...")
-
-    const buildSpinner = ora({
-        text: theme.secondary('Initializing build...'),
-        spinner: 'dots',
-        color: 'magenta'
-    }).start();
-
-    const out = (...args) => printWithSpinner(buildSpinner, ...args);
-
-    Log.onChange((newMessage) => {
-        out(newMessage)
+    let activeDisplay = null
+    let cancelLog = Log.onChange(message => {
+        if (activeDisplay) {
+            activeDisplay.log(message)
+            return
+        }
+        console.log(message)
     })
 
-    for (const [index, resourceName] of resourceNames.entries()) {
-        let resource = allResources[resourceName]
-        let deploymentId = Util.unique.newGlobalId()
+    try {
+        Log.info("Starting Build from CLI")
 
-        buildSpinner.text = theme.secondary(`Deploying resource ${theme.primary(resourceName)} [${index + 1}/${resourcesLength}]`);
+        let parsedTemplate = await getTemplate(templateFileName)
+        if (!parsedTemplate.success) return parsedTemplate
 
-        out(`Step: ${index + 1} / ${resourcesLength} starting Deployment`)
+        let template = parsedTemplate.parsedTemplate
+        Log.info(`Using template file: ${templateFileName}`)
 
-        let logSub = cloud.use(deploymentId).onLogChange((logs) => {
-            if (logs.success) {
-                for (const entry of logs.logs ?? []) {
-                    const indent = '  '.repeat(entry?.depth ?? 0)
-                    const marker = entry?.subElement ? theme.primary(`📂 ${entry.subElement}`) : theme.dim(entry?.log ?? '')
-                    out(`  ${theme.dim('│')} ${indent}${marker}`);
-                }
-            } else {
-                out(`  ${theme.error('✗ Failed to fetch logs')}`);
+        let allResources = template?.Resources ?? {}
+        let resourceNames = Object.keys(allResources)
+
+        Log.info(`Detected ${resourceNames.length}x Resources`)
+        Log.info("Start building...")
+
+        for (const [index, resourceName] of resourceNames.entries()) {
+            let deploymentId = Util.unique.newGlobalId()
+            let resourceStart = now()
+
+            Log.info(`\n${theme.secondary("Deploying resource")} ${theme.primary(resourceName)} ${theme.dim(`[${index + 1}/${resourceNames.length}]`)}`)
+
+            let display = createDeploymentStepsDisplay()
+            activeDisplay = display
+
+            let result = await deployResource(cloud, deploymentId, resourceName, allResources[resourceName], display)
+            activeDisplay = null
+
+            let duration = Math.round(now() - resourceStart)
+            if (!result.success) {
+                printBuildSummary(result, resourceName, duration)
             }
-        })
 
-        let result = await cloud.deploy({
-            deploymentId: deploymentId,
-            name: resourceName,
-            ...resource
-        })
-
-        out(`See Live log: ${frontendURL}/d/${deploymentId}`)
-
-        await logSub.reFetch()
-        logSub.unsubscribe()
-
-        printBuildSummary(result, resourceName)
-
-        if (result.success) {
-            playSound();
+            if (result.success) {
+                playSound()
+            }
         }
 
+        if (resourceNames.length > 1) {
+            Log.info(`\n  ${theme.dim(`All ${resourceNames.length} resources finished in ${Math.round(now() - startTime)}s`)}`)
+        }
+
+        return {success: true}
+    } finally {
+        activeDisplay?.stop()
+        cancelLog()
+    }
+}
+
+async function deployResource(cloud, deploymentId, resourceName, resource, display) {
+    let liveLogShown = false
+
+    const showLiveLog = deployment => {
+        if (liveLogShown || !deployment?.catalogId) return
+        liveLogShown = true
+        const url = `${frontendURL}/ci/${deployment.catalogId}`
+        display.log(`  ${theme.dim("live log")}  ${terminalLink(theme.link(url), url)}`)
     }
 
+    try {
+        Log.info("Start Deployment...")
 
-    buildSpinner.stop();
+        const uploadResult = await cloud.uploadOrFetchCode(deploymentId, resource.source)
+        if (!uploadResult.success) return uploadResult
 
-    let duration = Math.round(now() - startTime)
-    Log.info(`Command completed in ${duration}s`)
+        const startResult = await cloud.deployUpload({
+            ...resource,
+            deploymentId,
+            name: resourceName,
+            source: uploadResult.key
+        })
+        if (!startResult.success) return startResult
 
-    return {success: true}
+        Log.info(`Started deployment on the server (jobId: ${startResult.jobId})`)
+
+        return await pollDeployment(cloud, startResult.jobId, async status => {
+            const deploymentInfo = status.deployment ?? status
+            if (!deploymentInfo) return
+
+            const buildLogs = await fetchBuildLogs(cloud, deploymentInfo)
+            display.setDeployment(deploymentInfo, buildLogs)
+            showLiveLog(deploymentInfo)
+        })
+    } finally {
+        display.stop()
+    }
+}
+
+async function pollDeployment(cloud, jobId, onStatus) {
+    for (let i = 0; i < 4800; i++) {
+        await Util.time.sleep(500)
+
+        const status = await cloud.deployStatus(jobId)
+        if (!status.success) return status
+
+        await onStatus(status)
+
+        if (status.status === "done") return status.result
+    }
+
+    return {success: false, error: `The deployment status polling timed out. (jobId: ${jobId})`}
+}
+
+async function fetchBuildLogs(cloud, deploymentInfo) {
+    if (!deploymentInfo?.buildId) return undefined
+
+    const logsResult = await cloud.use(deploymentInfo.buildId).getLogs()
+    return logsResult?.success ? (logsResult.logs ?? []) : undefined
 }
 
 async function getTemplate(templateFileName) {

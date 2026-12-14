@@ -390,21 +390,19 @@ async function resolveElementLogs(cloud, logs) {
     return lines;
 }
 
-function printBuildSummary(result, resourceName) {
-    let isSuccess = result.success && result.buildDone;
+function printBuildSummary(result, resourceName, duration = null) {
+    const hasDuration = !Util.strings.isEmpty(duration);
 
-    if (isSuccess) {
-        console.log(`  ${theme.success('✔')} ${theme.secondary(resourceName)}`);
-        const url = result?.url?.toLowerCase();
-        if (url) {
-            console.log(`    ${theme.dim('└')} ${theme.link(`https://${url}`)}`);
-        }
-    } else {
-        console.log(`  ${theme.error('✗')} ${theme.secondary(resourceName)}`);
-        console.log(`    ${theme.dim('└')} ${theme.error('Build failed. See logs for details.')}`);
-        console.error(`\n    ${theme.dim('Debug info:')}`, result);
+    console.log(`\n  ${theme.error('✗')} ${theme.secondary(resourceName)}`);
+    console.log(`    ${theme.dim(hasDuration ? '├' : '└')} ${theme.error('Build failed. See logs for details.')}`);
+
+    if (hasDuration) {
+        console.log(`    ${theme.dim('└')} ${theme.dim(`duration: ${duration}s`)}`);
     }
-    if (!Util.strings.isEmpty(result.tip)) {
+
+    console.error(`\n    ${theme.dim('Debug info:')}`, result);
+
+    if (!Util.strings.isEmpty(result?.tip)) {
         console.log(boxen(theme.secondary('Tip: ') + result.tip.trim(), {
             title: '💡 How to fix',
             titleAlignment: 'center',
@@ -431,6 +429,11 @@ export function openURL(url) {
     exec(command);
 }
 
+function terminalLink(text, url) {
+    if (!process.stdout.isTTY || process.env.TERM === 'dumb') return text;
+    return `\x1b]8;;${url}\x1b\\${text}\x1b]8;;\x1b\\`;
+}
+
 export {
     Util,
     now,
@@ -442,5 +445,6 @@ export {
     withTitel,
     resolveElementLogs,
     printBuildSummary,
-    printWithSpinner
+    printWithSpinner,
+    terminalLink
 };
